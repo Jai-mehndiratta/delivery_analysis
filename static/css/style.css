@@ -1,0 +1,76 @@
+/* style.css -- Custom styles for Stock Delivery Analyser */
+
+body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+}
+
+/* ---- Status log ---- */
+.status-log {
+    max-height: 260px;
+    overflow-y: auto;
+    font-family: "Cascadia Code", "Fira Code", "Consolas", monospace;
+    font-size: 0.85rem;
+    line-height: 1.65;
+}
+
+.status-log::-webkit-scrollbar {
+    width: 6px;
+}
+.status-log::-webkit-scrollbar-track {
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 3px;
+}
+.status-log::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.25);
+    border-radius: 3px;
+}
+
+.log-line {
+    padding: 1px 0;
+    word-break: break-all;
+}
+.log-line.log-info    { color: #adb5bd; }
+.log-line.log-success { color: #75b798; }
+.log-line.log-error   { color: #ea868f; }
+.log-line.log-warning { color: #ffda6a; }
+
+/* ---- Progress bar ---- */
+.progress {
+    background-color: #e9ecef;
+    border-radius: 0.5rem;
+}
+.progress-bar {
+    font-weight: 600;
+    font-size: 0.85rem;
+    transition: width 0.4s ease;
+}
+
+/* ---- Cards ---- */
+.card {
+    border: none;
+    border-radius: 0.75rem;
+}
+
+/* ---- Buttons ---- */
+.btn {
+    border-radius: 0.5rem;
+}
+.btn-primary {
+    background-color: #2F5496;
+    border-color: #2F5496;
+}
+.btn-primary:hover {
+    background-color: #1e3f73;
+    border-color: #1e3f73;
+}
+.btn-success {
+    background-color: #198754;
+    border-color: #198754;
+}
+
+/* ---- Responsive tweaks ---- */
+@media (max-width: 576px) {
+    .navbar-brand { font-size: 1rem; }
+    .status-log { max-height: 180px; }
+}

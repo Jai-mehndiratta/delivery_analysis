@@ -1,0 +1,230 @@
+/**
+ * app.js -- Client-side logic for the Stock Delivery Analyser.
+ *
+ * - Starts report generation via POST /api/generate
+ * - Polls GET /api/status/<task_id> every 1.5 s
+ * - Updates the progress bar, status log, and download button
+ */
+
+let currentTaskId = null;
+let pollingTimer   = null;
+let downloadReady  = false;
+
+// ---- DOM refs ------------------------------------------------------------
+const $btnGenerate     = document.getElementById("btnGenerate");
+const $btnGenerateText = document.getElementById("btnGenerateText");
+const $btnGenSpinner   = document.getElementById("btnGenerateSpinner");
+const $startDate       = document.getElementById("startDate");
+const $endDate         = document.getElementById("endDate");
+const $progressCard    = document.getElementById("progressCard");
+const $progressBar     = document.getElementById("progressBar");
+const $progressPercent = document.getElementById("progressPercent");
+const $progressTitle   = document.getElementById("progressTitle");
+const $progressMessage = document.getElementById("progressMessage");
+const $statusLog       = document.getElementById("statusLog");
+const $downloadArea    = document.getElementById("downloadArea");
+const $btnDownload     = document.getElementById("btnDownload");
+const $errorArea       = document.getElementById("errorArea");
+
+// ---- Init: set default date range (last 5 trading days) -------------------
+(function initDates() {
+    const now = new Date();
+    const end = new Date(now);
+    // Walk back ~7 calendar days to get ~5 trading days
+    const start = new Date(now);
+    start.setDate(start.getDate() - 7);
+
+    $endDate.value   = toDateString(end);
+    $startDate.value = toDateString(start);
+})();
+
+function toDateString(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+}
+
+// ---- Start generation -----------------------------------------------------
+function startGeneration() {
+    const startStr = $startDate.value.trim();
+    const endStr   = $endDate.value.trim();
+
+    if (!startStr || !endStr) {
+        alert("Please select both a Start Date and an End Date.");
+        return;
+    }
+
+    if (startStr > endStr) {
+        alert("Start Date must be on or before End Date.");
+        return;
+    }
+
+    // UI: disable button, show spinner
+    $btnGenerate.disabled = true;
+    $btnGenerateText.classList.add("d-none");
+    $btnGenSpinner.classList.remove("d-none");
+
+    // Show progress card, reset state
+    $progressCard.classList.remove("d-none");
+    $downloadArea.classList.add("d-none");
+    $errorArea.classList.add("d-none");
+    downloadReady = false;
+
+    setProgress(0, "Connecting ...");
+    clearLog();
+    appendLog("Sending request to server ...", "info");
+
+    // POST to /api/generate
+    fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start_date: startStr, end_date: endStr }),
+    })
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+            if (data.error) {
+                showError(data.error);
+                resetButton();
+                return;
+            }
+            currentTaskId = data.task_id;
+            appendLog("Task " + currentTaskId + " started.", "info");
+            startPolling();
+        })
+        .catch(function (err) {
+            showError("Network error: " + err.message);
+            resetButton();
+        });
+}
+
+// ---- Polling --------------------------------------------------------------
+function startPolling() {
+    if (pollingTimer) clearInterval(pollingTimer);
+    pollingTimer = setInterval(pollStatus, 1500);
+}
+
+function pollStatus() {
+    if (!currentTaskId) return;
+
+    fetch("/api/status/" + currentTaskId)
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+            if (data.error) {
+                showError(data.error);
+                stopPolling();
+                resetButton();
+                return;
+            }
+
+            // Update progress
+            setProgress(data.progress || 0, data.message || "");
+
+            // Update log
+            if (data.log && data.log.length > 0) {
+                syncLog(data.log);
+            }
+
+            // Handle terminal states
+            if (data.status === "completed") {
+                setProgress(100, "Report ready!");
+                $progressBar.classList.remove("progress-bar-animated");
+                $progressBar.classList.add("bg-success");
+                $progressTitle.textContent = "Report Complete";
+                $downloadArea.classList.remove("d-none");
+                downloadReady = true;
+                stopPolling();
+                resetButton();
+            }
+
+            if (data.status === "error") {
+                $progressBar.classList.remove("progress-bar-animated");
+                $progressBar.classList.add("bg-danger");
+                $progressTitle.textContent = "Error";
+                showError(data.error || "An unknown error occurred.");
+                stopPolling();
+                resetButton();
+            }
+        })
+        .catch(function (err) {
+            appendLog("Polling error: " + err.message, "error");
+        });
+}
+
+function stopPolling() {
+    if (pollingTimer) {
+        clearInterval(pollingTimer);
+        pollingTimer = null;
+    }
+}
+
+// ---- Progress bar ---------------------------------------------------------
+function setProgress(pct, message) {
+    pct = Math.max(0, Math.min(100, Math.round(pct)));
+    $progressBar.style.width = pct + "%";
+    $progressBar.textContent = pct + "%";
+    $progressPercent.textContent = pct + "%";
+    if (message) {
+        $progressMessage.textContent = message;
+    }
+}
+
+// ---- Status log -----------------------------------------------------------
+function clearLog() {
+    $statusLog.innerHTML = "";
+}
+
+function appendLog(msg, level) {
+    level = level || "info";
+    var div = document.createElement("div");
+    div.className = "log-line log-" + level;
+    div.textContent = msg;
+    $statusLog.appendChild(div);
+    $statusLog.scrollTop = $statusLog.scrollHeight;
+}
+
+/**
+ * Synchronise the log in the DOM with the full log array from the server.
+ * Only appends lines that are newer than what we already have.
+ */
+function syncLog(serverLog) {
+    var currentLines = $statusLog.querySelectorAll(".log-line");
+    var currentCount = currentLines.length;
+
+    for (var i = currentCount; i < serverLog.length; i++) {
+        // Simple heuristic: colour-code based on content
+        var line = serverLog[i];
+        var level = "info";
+        if (/error|fail|fatal/i.test(line)) {
+            level = "error";
+        } else if (/warn/i.test(line)) {
+            level = "warning";
+        } else if (/done|complete|ready|saved/i.test(line)) {
+            level = "success";
+        }
+        appendLog(line, level);
+    }
+}
+
+// ---- Download -------------------------------------------------------------
+function downloadReport() {
+    if (!downloadReady || !currentTaskId) {
+        alert("Report is not ready yet. Please wait for completion.");
+        return;
+    }
+    window.location.href = "/api/download/" + currentTaskId;
+}
+
+// ---- Error display --------------------------------------------------------
+function showError(msg) {
+    $errorArea.textContent = msg;
+    $errorArea.classList.remove("d-none");
+    appendLog("ERROR: " + msg, "error");
+}
+
+// ---- Button reset ---------------------------------------------------------
+function resetButton() {
+    $btnGenerate.disabled = false;
+    $btnGenerateText.classList.remove("d-none");
+    $btnGenSpinner.classList.add("d-none");
+}
