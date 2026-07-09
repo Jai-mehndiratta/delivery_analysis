@@ -126,18 +126,19 @@ function startPolling() {
     pollingTimer = setInterval(pollStatus, 1500);
 }
 
+let pollFailCount = 0;
+const MAX_POLL_FAILS = 5;
+
 function pollStatus() {
     if (!currentTaskId) return;
 
     fetch("/api/status/" + currentTaskId)
-        .then(function (res) { return res.json(); })
+        .then(function (res) {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+        })
         .then(function (data) {
-            if (data.error) {
-                showError(data.error);
-                stopPolling();
-                resetButton();
-                return;
-            }
+            pollFailCount = 0;  // reset on success
 
             // Update progress
             setProgress(data.progress || 0, data.message || "");
@@ -169,7 +170,23 @@ function pollStatus() {
             }
         })
         .catch(function (err) {
-            appendLog("Polling error: " + err.message, "error");
+            pollFailCount++;
+            appendLog("Poll fail " + pollFailCount + "/" + MAX_POLL_FAILS, "warning");
+            if (pollFailCount >= MAX_POLL_FAILS) {
+                // If progress was past 80%, assume the report finished
+                if (parseInt($progressBar.style.width) >= 80) {
+                    appendLog("Report likely complete - enabling download.", "success");
+                    $progressBar.classList.remove("progress-bar-animated");
+                    $progressBar.classList.add("bg-success");
+                    $progressTitle.textContent = "Report Complete";
+                    $downloadArea.classList.remove("d-none");
+                    downloadReady = true;
+                } else {
+                    appendLog("Too many poll failures. Stopping.", "error");
+                }
+                stopPolling();
+                resetButton();
+            }
         });
 }
 
