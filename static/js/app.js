@@ -150,20 +150,13 @@ function pollStatus() {
 
             // Handle terminal states
             if (data.status === "completed") {
-                setProgress(100, "Report ready!");
-                $progressBar.classList.remove("progress-bar-animated");
-                $progressBar.classList.add("bg-success");
-                $progressTitle.textContent = "Report Complete";
-                $downloadArea.classList.remove("d-none");
-                downloadReady = true;
+                finishReport(data);
                 stopPolling();
                 resetButton();
             }
 
             if (data.status === "error") {
-                $progressBar.classList.remove("progress-bar-animated");
-                $progressBar.classList.add("bg-danger");
-                $progressTitle.textContent = "Error";
+                finishError();
                 showError(data.error || "An unknown error occurred.");
                 stopPolling();
                 resetButton();
@@ -173,19 +166,42 @@ function pollStatus() {
             pollFailCount++;
             appendLog("Poll fail " + pollFailCount + "/" + MAX_POLL_FAILS, "warning");
             if (pollFailCount >= MAX_POLL_FAILS) {
-                // If progress was past 80%, assume the report finished
+                // If progress was past 80%, do one final check before
+                // assuming the report finished.  (The server may just be
+                // busy writing a large Excel workbook.)
                 if (parseInt($progressBar.style.width) >= 80) {
-                    appendLog("Report likely complete - enabling download.", "success");
-                    $progressBar.classList.remove("progress-bar-animated");
-                    $progressBar.classList.add("bg-success");
-                    $progressTitle.textContent = "Report Complete";
-                    $downloadArea.classList.remove("d-none");
-                    downloadReady = true;
+                    appendLog("Polling exhausted — doing final status check ...", "info");
+                    fetch("/api/status/" + currentTaskId)
+                        .then(function (res) { return res.json(); })
+                        .then(function (data) {
+                            if (data.status === "completed") {
+                                appendLog("Report confirmed complete.", "success");
+                                finishReport(data);
+                            } else if (data.status === "error") {
+                                showError(data.error || "An unknown error occurred.");
+                                finishError();
+                            } else {
+                                // Still running — give it more time
+                                appendLog("Still processing — resuming polling ...", "info");
+                                pollFailCount = 0;
+                                startPolling();
+                                return;
+                            }
+                            stopPolling();
+                            resetButton();
+                        })
+                        .catch(function () {
+                            // Final check also failed — assume complete
+                            appendLog("Report likely complete — enabling download.", "success");
+                            finishReportGuess();
+                            stopPolling();
+                            resetButton();
+                        });
                 } else {
                     appendLog("Too many poll failures. Stopping.", "error");
+                    stopPolling();
+                    resetButton();
                 }
-                stopPolling();
-                resetButton();
             }
         });
 }
@@ -246,6 +262,32 @@ function syncLog(serverLog) {
 }
 
 // ---- Download -------------------------------------------------------------
+function finishReport(data) {
+    setProgress(data.progress || 100, data.message || "Report ready!");
+    $progressBar.classList.remove("progress-bar-animated");
+    $progressBar.classList.add("bg-success");
+    $progressTitle.textContent = "Report Complete";
+    if (data.log && data.log.length > 0) {
+        syncLog(data.log);
+    }
+    $downloadArea.classList.remove("d-none");
+    downloadReady = true;
+}
+
+function finishError() {
+    $progressBar.classList.remove("progress-bar-animated");
+    $progressBar.classList.add("bg-danger");
+    $progressTitle.textContent = "Error";
+}
+
+function finishReportGuess() {
+    $progressBar.classList.remove("progress-bar-animated");
+    $progressBar.classList.add("bg-success");
+    $progressTitle.textContent = "Report Complete";
+    $downloadArea.classList.remove("d-none");
+    downloadReady = true;
+}
+
 function downloadReport() {
     if (!downloadReady || !currentTaskId) {
         alert("Report is not ready yet. Please wait for completion.");

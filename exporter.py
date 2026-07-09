@@ -11,6 +11,7 @@ Sheets:
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -68,21 +69,33 @@ _FMT_DEC = "#,##0.00"
 _FMT_SCORE = "0.0000"
 
 
+# Threshold above which per-cell formatting is skipped to avoid GIL stalls
+# that starve the Flask request thread and cause 502 Bad Gateway on Render.
+_MAX_FORMAT_ROWS = 5_000
+
+
 def _format_sheet(
     ws: Worksheet,
     pct_cols: list[str] | None = None,
     int_cols: list[str] | None = None,
     dec_cols: list[str] | None = None,
     score_cols: list[str] | None = None,
+    max_format_rows: int = _MAX_FORMAT_ROWS,
 ) -> None:
     """Apply consistent formatting: bold headers, borders, number formats,
-    auto-fit column widths, freeze top row, enable auto-filter."""
+    auto-fit column widths, freeze top row, enable auto-filter.
+
+    For sheets with more than *max_format_rows* data rows, per-cell
+    border & alignment formatting is only applied to the first
+    *max_format_rows* rows so the workbook writes quickly and the
+    server stays responsive to HTTP requests.
+    """
     num_rows = ws.max_row - 1
     num_cols = ws.max_column
     if num_rows < 0:
         return
 
-    # Header row
+    # ---- Header row (always formatted) ---------------------------------------
     for col_idx in range(1, num_cols + 1):
         cell = ws.cell(row=1, column=col_idx)
         cell.font = _HEADER_FONT
@@ -90,20 +103,25 @@ def _format_sheet(
         cell.alignment = _HEADER_ALIGNMENT
         cell.border = _THIN_BORDER
 
-    # Data rows
-    for row_idx in range(2, num_rows + 2):
+    # ---- Data rows (skip per-cell for huge sheets) ---------------------------
+    format_limit = min(num_rows, max_format_rows) + 2  # +2 for 1-based offset
+    for row_idx in range(2, format_limit):
         for col_idx in range(1, num_cols + 1):
             cell = ws.cell(row=row_idx, column=col_idx)
             cell.alignment = _DATA_ALIGNMENT
             cell.border = _THIN_BORDER
+        # Yield the GIL every 500 rows so the Flask request thread can
+        # handle status polls and download requests.
+        if row_idx % 500 == 0:
+            time.sleep(0)
 
-    # Header -> column index map
+    # ---- Header -> column index map ------------------------------------------
     header_map: dict[str, int] = {}
     for col_idx in range(1, num_cols + 1):
         val = str(ws.cell(row=1, column=col_idx).value)
         header_map[val] = col_idx
 
-    # Number formats
+    # ---- Number formats (only formatted rows) --------------------------------
     for label_list, fmt in [
         (pct_cols or [], _FMT_PCT),
         (int_cols or [], _FMT_INT),
@@ -113,19 +131,19 @@ def _format_sheet(
         for hdr in label_list:
             if hdr in header_map:
                 col = header_map[hdr]
-                for row_idx in range(2, num_rows + 2):
+                for row_idx in range(2, format_limit):
                     ws.cell(row=row_idx, column=col).number_format = fmt
 
-    # Auto-fit widths
+    # ---- Auto-fit widths (sample first 100 rows) -----------------------------
     for col_idx in range(1, num_cols + 1):
         max_width = 8
-        for row_idx in range(1, min(num_rows + 2, 100)):  # sample first 100 rows
+        for row_idx in range(1, min(num_rows + 2, 100)):
             val = ws.cell(row=row_idx, column=col_idx).value
             if val is not None:
                 max_width = max(max_width, len(str(val)))
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max_width + 4, 35)
 
-    # Freeze + filter
+    # ---- Freeze + filter -----------------------------------------------------
     ws.freeze_panes = "A2"
     if num_rows > 0:
         ws.auto_filter.ref = f"A1:{get_column_letter(num_cols)}{num_rows + 1}"

@@ -214,15 +214,23 @@ def _run_pipeline(task_id: str, start_date: date, end_date: date) -> None:
                     f"({liq_removed} removed by liquidity filter, "
                     f"{len(midcap)} in midcap range).")
 
-        # ---- Phase 4: Export (75-100 %) ------------------------------------
+        # ---- Phase 4: Export (80-100 %) ------------------------------------
         _update_task(task_id, progress=80,
-                     message="Generating Excel report ...")
+                     message="Writing Excel data ...")
         _append_log(task_id, "Phase 4/4: Writing Excel workbook ...")
+
+        # Write sheets (fast — pandas to_excel)
+        _update_task(task_id, progress=85,
+                     message="Formatting workbook ...")
 
         output_path = export_analysis(
             master, all_stocks, top_n, midcap,
             vstats, liq_removed,
         )
+
+        _update_task(task_id, progress=95,
+                     message="Finalising ...")
+        _append_log(task_id, f"Report saved: {output_path.name}")
 
         _update_task(
             task_id,
@@ -231,7 +239,6 @@ def _run_pipeline(task_id: str, start_date: date, end_date: date) -> None:
             message="Report ready!",
             output_file=str(output_path),
         )
-        _append_log(task_id, f"Report saved: {output_path.name}")
         _append_log(task_id,
                     "DONE -- Click 'Download Report' to get the file.")
 
