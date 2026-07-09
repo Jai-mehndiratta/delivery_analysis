@@ -1,25 +1,25 @@
 """
-exporter.py -- Write analysis results to a formatted 4-sheet Excel workbook.
+exporter.py -- Write analysis results to a formatted 5-sheet Excel workbook.
+
+Uses **xlsxwriter** (C extension) instead of openpyxl so the GIL is released
+during writes and memory stays low — openpyxl kept ~720K Cell objects in RAM
+for a 30-day report, exceeding Render's 512 MB limit.
 
 Sheets:
 * **Daily Master**  -- combined daily data for debugging / verification
 * **All Stocks**    -- every symbol's per-symbol statistics
 * **Top 20**        -- top 20 by composite score (after liquidity filter)
+* **Midcap Top 30** -- midcap range (5000–100000 Cr proxy)
 * **Validation**    -- audit trail: files, rows, filters, missing data
 """
 
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 
 import pandas as pd
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.worksheet import Worksheet
 
-from analyzer import ANALYSIS_COLUMNS
 from config import (
     COL_AVG_CLOSE,
     COL_AVG_DELIVERABLE_QTY,
@@ -52,101 +52,123 @@ from parser import ValidationStats
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Style constants
+# xlsxwriter format definitions (built once, reused across sheets)
 # ---------------------------------------------------------------------------
 
-_HEADER_FONT = Font(name="Calibri", bold=True, size=11, color="FFFFFF")
-_HEADER_FILL = PatternFill(start_color="2F5496", end_color="2F5496", fill_type="solid")
-_HEADER_ALIGNMENT = Alignment(horizontal="center", vertical="center", wrap_text=True)
-_THIN_BORDER = Border(
-    left=Side(style="thin"), right=Side(style="thin"),
-    top=Side(style="thin"), bottom=Side(style="thin"),
-)
-_DATA_ALIGNMENT = Alignment(horizontal="center", vertical="center")
-_FMT_PCT = "0.00"
-_FMT_INT = "#,##0"
-_FMT_DEC = "#,##0.00"
-_FMT_SCORE = "0.0000"
+def _make_formats(workbook) -> dict:
+    """Create reusable format objects for an xlsxwriter Workbook."""
+    return {
+        "header": workbook.add_format({
+            "bold": True,
+            "font_color": "white",
+            "bg_color": "#2F5496",
+            "border": 1,
+            "align": "center",
+            "valign": "vcenter",
+            "text_wrap": True,
+        }),
+        "pct": workbook.add_format({
+            "num_format": "0.00",
+            "align": "center",
+            "border": 1,
+        }),
+        "int": workbook.add_format({
+            "num_format": "#,##0",
+            "align": "center",
+            "border": 1,
+        }),
+        "dec": workbook.add_format({
+            "num_format": "#,##0.00",
+            "align": "center",
+            "border": 1,
+        }),
+        "score": workbook.add_format({
+            "num_format": "0.0000",
+            "align": "center",
+            "border": 1,
+        }),
+        "text": workbook.add_format({
+            "align": "center",
+            "border": 1,
+        }),
+        "bold_text": workbook.add_format({
+            "bold": True,
+            "border": 1,
+        }),
+    }
 
 
-# Threshold above which per-cell formatting is skipped to avoid GIL stalls
-# that starve the Flask request thread and cause 502 Bad Gateway on Render.
-_MAX_FORMAT_ROWS = 5_000
-
-
-def _format_sheet(
-    ws: Worksheet,
+def _format_xlsx_sheet(
+    worksheet,
+    workbook,
+    headers: list[str],
+    num_rows: int,
     pct_cols: list[str] | None = None,
     int_cols: list[str] | None = None,
     dec_cols: list[str] | None = None,
     score_cols: list[str] | None = None,
-    max_format_rows: int = _MAX_FORMAT_ROWS,
+    df: pd.DataFrame | None = None,
 ) -> None:
-    """Apply consistent formatting: bold headers, borders, number formats,
-    auto-fit column widths, freeze top row, enable auto-filter.
+    """Apply header styling, column number formats, widths, freeze & filter.
 
-    For sheets with more than *max_format_rows* data rows, per-cell
-    border & alignment formatting is only applied to the first
-    *max_format_rows* rows so the workbook writes quickly and the
-    server stays responsive to HTTP requests.
+    All formatting is done at column level (O(num_cols)) — there are **no**
+    per-cell loops, so the function completes in milliseconds regardless of
+    row count.
     """
-    num_rows = ws.max_row - 1
-    num_cols = ws.max_column
-    if num_rows < 0:
+    num_cols = len(headers)
+    if num_cols == 0 or num_rows == 0:
         return
 
-    # ---- Header row (always formatted) ---------------------------------------
-    for col_idx in range(1, num_cols + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.font = _HEADER_FONT
-        cell.fill = _HEADER_FILL
-        cell.alignment = _HEADER_ALIGNMENT
-        cell.border = _THIN_BORDER
+    fmts = _make_formats(workbook)
 
-    # ---- Data rows (skip per-cell for huge sheets) ---------------------------
-    format_limit = min(num_rows, max_format_rows) + 2  # +2 for 1-based offset
-    for row_idx in range(2, format_limit):
-        for col_idx in range(1, num_cols + 1):
-            cell = ws.cell(row=row_idx, column=col_idx)
-            cell.alignment = _DATA_ALIGNMENT
-            cell.border = _THIN_BORDER
-        # Yield the GIL every 500 rows so the Flask request thread can
-        # handle status polls and download requests.
-        if row_idx % 500 == 0:
-            time.sleep(0)
+    # ---- Overwrite header row with styled format -------------------------
+    for col_idx, hdr in enumerate(headers):
+        worksheet.write(0, col_idx, str(hdr), fmts["header"])
 
-    # ---- Header -> column index map ------------------------------------------
-    header_map: dict[str, int] = {}
-    for col_idx in range(1, num_cols + 1):
-        val = str(ws.cell(row=1, column=col_idx).value)
-        header_map[val] = col_idx
+    # ---- Map header name → column index ----------------------------------
+    header_map: dict[str, int] = {str(h): i for i, h in enumerate(headers)}
 
-    # ---- Number formats (only formatted rows) --------------------------------
-    for label_list, fmt in [
-        (pct_cols or [], _FMT_PCT),
-        (int_cols or [], _FMT_INT),
-        (dec_cols or [], _FMT_DEC),
-        (score_cols or [], _FMT_SCORE),
+    # ---- Apply column-level number formats (O(1) per column) -------------
+    for label_list, fmt_key in [
+        (pct_cols or [], "pct"),
+        (int_cols or [], "int"),
+        (dec_cols or [], "dec"),
+        (score_cols or [], "score"),
     ]:
         for hdr in label_list:
             if hdr in header_map:
                 col = header_map[hdr]
-                for row_idx in range(2, format_limit):
-                    ws.cell(row=row_idx, column=col).number_format = fmt
+                worksheet.set_column(col, col, None, fmts[fmt_key])
 
-    # ---- Auto-fit widths (sample first 100 rows) -----------------------------
-    for col_idx in range(1, num_cols + 1):
-        max_width = 8
-        for row_idx in range(1, min(num_rows + 2, 100)):
-            val = ws.cell(row=row_idx, column=col_idx).value
-            if val is not None:
-                max_width = max(max_width, len(str(val)))
-        ws.column_dimensions[get_column_letter(col_idx)].width = min(max_width + 4, 35)
+    # Apply text format (with border) to columns without special fmt
+    for col_idx in range(num_cols):
+        hdr = headers[col_idx]
+        already_fmt = False
+        for label_list in (pct_cols or [], int_cols or [], dec_cols or [],
+                           score_cols or []):
+            if hdr in label_list:
+                already_fmt = True
+                break
+        if not already_fmt:
+            worksheet.set_column(col_idx, col_idx, None, fmts["text"])
 
-    # ---- Freeze + filter -----------------------------------------------------
-    ws.freeze_panes = "A2"
-    if num_rows > 0:
-        ws.auto_filter.ref = f"A1:{get_column_letter(num_cols)}{num_rows + 1}"
+    # ---- Auto-fit column widths (from header + DataFrame sample) ---------
+    for col_idx in range(num_cols):
+        max_width = len(str(headers[col_idx])) + 2
+        if df is not None and col_idx < len(df.columns):
+            col_name = df.columns[col_idx]
+            # Sample up to 200 non-null values
+            sample = df[col_name].dropna().head(200)
+            for val in sample:
+                cell_len = len(str(val))
+                if cell_len > max_width:
+                    max_width = cell_len
+        # Cap width at 40 chars
+        worksheet.set_column(col_idx, col_idx, min(max_width + 2, 40))
+
+    # ---- Freeze header + auto-filter -------------------------------------
+    worksheet.freeze_panes(1, 0)
+    worksheet.autofilter(0, 0, num_rows, num_cols - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -161,56 +183,78 @@ def export_analysis(
     vstats: ValidationStats,
     liquidity_filtered_count: int,
 ) -> Path:
-    """Write the complete 5-sheet workbook."""
+    """Write the complete 5-sheet workbook using xlsxwriter.
+
+    xlsxwriter streams data to disk in C and releases the GIL, so the
+    server stays responsive and memory stays under Render's 512 MB limit
+    even for 30-day reports.
+    """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     output_path = OUTPUT_DIR / OUTPUT_FILENAME
 
-    logger.info("Exporting analysis to %s ...", output_path)
+    logger.info("Exporting analysis to %s (engine=xlsxwriter) ...", output_path)
 
-    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-        # ---- Sheet 1: Daily Master -----------------------------------------
-        daily_master.to_excel(writer, sheet_name=SHEET_DAILY_MASTER, index=False)
-        _format_sheet(
-            writer.sheets[SHEET_DAILY_MASTER],
+    with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
+        # ---- Sheet 1: Daily Master ---------------------------------------
+        dm_headers = [str(c) for c in daily_master.columns]
+        daily_master.to_excel(writer, sheet_name=SHEET_DAILY_MASTER, index=False,
+                              header=True, startrow=0)
+        _format_xlsx_sheet(
+            writer.sheets[SHEET_DAILY_MASTER], writer.book,
+            dm_headers, len(daily_master),
             pct_cols=[COL_DELIVERY_PERCENT],
             int_cols=[COL_VOLUME, COL_DELIVERABLE_QTY],
             dec_cols=[COL_CLOSE, COL_DELIVERY_VALUE, COL_TRADED_VALUE],
+            df=daily_master,
         )
 
-        # ---- Sheet 2: All Stocks -------------------------------------------
+        # ---- Sheet 2: All Stocks -----------------------------------------
+        as_headers = [str(c) for c in all_stocks.columns]
         all_stocks.to_excel(writer, sheet_name=SHEET_ALL_STOCKS, index=False)
-        _format_sheet(
-            writer.sheets[SHEET_ALL_STOCKS],
+        _format_xlsx_sheet(
+            writer.sheets[SHEET_ALL_STOCKS], writer.book,
+            as_headers, len(all_stocks),
             pct_cols=[COL_AVG_DELIVERY_PCT],
             int_cols=[COL_AVG_VOLUME, COL_AVG_DELIVERABLE_QTY, COL_TRADING_DAYS],
             dec_cols=[COL_AVG_DELIVERY_VALUE, COL_AVG_TRADED_VALUE, COL_AVG_CLOSE],
+            df=all_stocks,
         )
 
-        # ---- Sheet 3: Top 30 -----------------------------------------------
+        # ---- Sheet 3: Top 30 ---------------------------------------------
+        tn_headers = [str(c) for c in top_n.columns]
         top_n.to_excel(writer, sheet_name=SHEET_TOP20, index=False)
-        _format_sheet(
-            writer.sheets[SHEET_TOP20],
+        _format_xlsx_sheet(
+            writer.sheets[SHEET_TOP20], writer.book,
+            tn_headers, len(top_n),
             pct_cols=[COL_AVG_DELIVERY_PCT],
             int_cols=[COL_AVG_VOLUME, COL_AVG_DELIVERABLE_QTY, COL_TRADING_DAYS],
             dec_cols=[COL_AVG_DELIVERY_VALUE, COL_AVG_TRADED_VALUE, COL_AVG_CLOSE],
+            df=top_n,
         )
 
-        # ---- Sheet 4: Midcap Top 30 (5000–100000 Cr) -----------------------
+        # ---- Sheet 4: Midcap Top 30 --------------------------------------
+        mc_headers = [str(c) for c in midcap.columns]
         midcap.to_excel(writer, sheet_name=SHEET_MIDCAP, index=False)
-        _format_sheet(
-            writer.sheets[SHEET_MIDCAP],
+        _format_xlsx_sheet(
+            writer.sheets[SHEET_MIDCAP], writer.book,
+            mc_headers, len(midcap),
             pct_cols=[COL_AVG_DELIVERY_PCT],
             int_cols=[COL_AVG_VOLUME, COL_AVG_DELIVERABLE_QTY, COL_TRADING_DAYS],
             dec_cols=[COL_AVG_DELIVERY_VALUE, COL_AVG_TRADED_VALUE, COL_AVG_CLOSE],
+            df=midcap,
         )
 
-        # ---- Sheet 5: Validation -------------------------------------------
+        # ---- Sheet 5: Validation -----------------------------------------
         _write_validation_sheet(writer, vstats, liquidity_filtered_count,
                                 len(daily_master), len(all_stocks))
 
     logger.info("Export complete: 5 sheets, %d symbols.", len(all_stocks))
     return output_path
 
+
+# ---------------------------------------------------------------------------
+# Validation sheet
+# ---------------------------------------------------------------------------
 
 def _write_validation_sheet(
     writer: pd.ExcelWriter,
@@ -219,9 +263,8 @@ def _write_validation_sheet(
     daily_master_rows: int,
     all_stocks_count: int,
 ) -> None:
-    """Build the Validation worksheet with key-value audit data."""
+    """Build the Validation worksheet using xlsxwriter's native API."""
     def _s(val: object) -> str:
-        """Convert a value to its natural string representation."""
         if isinstance(val, bool):
             return "Yes" if val else "No"
         if isinstance(val, int):
@@ -271,19 +314,23 @@ def _write_validation_sheet(
     else:
         add("  (none)", "-")
 
+    sheet_name = SHEET_VALIDATION
+    # Let pandas write the raw data first so the sheet is created
     df = pd.DataFrame(rows, columns=["Metric", "Value"])
-    df.to_excel(writer, sheet_name=SHEET_VALIDATION, index=False)
+    df.to_excel(writer, sheet_name=sheet_name, index=False)
 
-    ws = writer.sheets[SHEET_VALIDATION]
-    # Bold the section headers
-    for row_idx in range(1, len(rows) + 2):
-        cell = ws.cell(row=row_idx, column=1)
-        val = str(cell.value or "")
-        if val.startswith("===") or val == "":
-            cell.font = Font(name="Calibri", bold=True, size=11)
-        cell.border = _THIN_BORDER
-        ws.cell(row=row_idx, column=2).border = _THIN_BORDER
+    ws = writer.sheets[sheet_name]
+    wb = writer.book
 
-    ws.column_dimensions["A"].width = 40
-    ws.column_dimensions["B"].width = 75
-    ws.freeze_panes = "A2"
+    bold_fmt = wb.add_format({"bold": True, "border": 1})
+    normal_fmt = wb.add_format({"border": 1})
+
+    for row_idx, (label, value) in enumerate(rows):
+        is_header = str(label).startswith("===") or label == ""
+        fmt = bold_fmt if is_header else normal_fmt
+        ws.write(row_idx, 0, label, fmt)
+        ws.write(row_idx, 1, value, fmt)
+
+    ws.set_column(0, 0, 42)
+    ws.set_column(1, 1, 78)
+    ws.freeze_panes(1, 0)
