@@ -60,10 +60,32 @@ function startGeneration() {
         return;
     }
 
+    // Warn if range is all weekend
+    const s = new Date(startStr + "T00:00:00");
+    const e = new Date(endStr + "T00:00:00");
+    let tradingDays = 0;
+    for (let d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
+        if (d.getDay() !== 0 && d.getDay() !== 6) tradingDays++;
+    }
+    if (tradingDays === 0) {
+        alert("The selected date range contains only weekends.\n\nPlease include at least one weekday.");
+        return;
+    }
+
     // UI: disable button, show spinner
     $btnGenerate.disabled = true;
     $btnGenerateText.classList.add("d-none");
     $btnGenSpinner.classList.remove("d-none");
+
+    // Safety: re-enable button after 10 minutes no matter what
+    setTimeout(function () {
+        if ($btnGenerate.disabled) {
+            $btnGenerate.disabled = false;
+            $btnGenerateText.classList.remove("d-none");
+            $btnGenSpinner.classList.add("d-none");
+            appendLog("Button auto-reset after timeout.", "warning");
+        }
+    }, 600000);
 
     // Show progress card, reset state
     $progressCard.classList.remove("d-none");
